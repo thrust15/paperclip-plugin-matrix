@@ -1,5 +1,6 @@
 import { definePlugin, runWorker, type PluginContext, type PluginPerformActionContext } from "@paperclipai/plugin-sdk";
 import { sayIfCannotRead } from "./encryption.js";
+import { carryOverOldState } from "./old-state.js";
 import { connect, errorMessage, joinRoom, NOT_CONFIGURED, request } from "./matrix.js";
 import { linkedMatrixUser, startLink, unlinkUser } from "./links.js";
 import { projectRoomChoices, setProjectRoom } from "./project-rooms.js";
@@ -89,6 +90,7 @@ const plugin = definePlugin({
   async onConfigChanged(_config, context) {
     if (!context?.companyId) return;
     await joinDefaultRoom(requireContext(), context.companyId);
+    await carryOverOldState(requireContext(), context.companyId);
     startSync(requireContext(), context.companyId);
   },
 

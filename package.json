@@ -1,6 +1,6 @@
 {
   "name": "@thomas-elliott/paperclip-plugin-matrix",
-  "version": "0.1.1",
+  "version": "0.2.0-nik.1",
   "type": "module",
   "description": "Connect a Paperclip instance to Matrix",
   "scripts": {
@@ -35,7 +35,7 @@
     "node": ">=24.11.0"
   },
   "devDependencies": {
-    "@paperclipai/plugin-sdk": "2026.1023.0",
+    "@paperclipai/plugin-sdk": "2026.1214.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.8",
     "esbuild": "^0.27.3",

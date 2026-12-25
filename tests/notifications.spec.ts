@@ -59,76 +59,6 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("issue notifications", () => {
-  it("posts a new issue to the default room, linked to Paperclip", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({ assigneeAgentId: "agent-1" })] });
-
-    await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
-
-    const [message] = homeserver.messagesIn(DEFAULT_ROOM);
-    expect(message.msgtype).toBe("m.notice");
-    expect(message.body).toContain("ACME-7");
-    expect(message.body).toContain("Fix the login page");
-    expect(message.body).toContain("Builder");
-    expect(message.formatted_body).toContain('href="https://paperclip.example.com/ACME/issues/ACME-7"');
-  });
-
-  it("posts to the project's own room when it has one", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({ projectId: "proj-backend" })] });
-
-    await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
-
-    expect(homeserver.messagesIn(PROJECT_ROOM)).toHaveLength(1);
-    expect(homeserver.messagesIn(DEFAULT_ROOM)).toHaveLength(0);
-  });
-
-  it("uses the default room for a project without its own room", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({ projectId: "proj-docs" })] });
-
-    await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
-
-    expect(homeserver.messagesIn(DEFAULT_ROOM)).toHaveLength(1);
-  });
-
-  it("posts once when an issue becomes done", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({ status: "done" })] });
-    const base = { companyId: COMPANY, entityType: "issue", entityId: "issue-1" };
-
-    await harness.emit("issue.updated", { status: "done", _previous: { status: "in_review" } }, base);
-    // Later edits to a done issue, such as a new title, are not news.
-    await harness.emit("issue.updated", { title: "Fix the login form", _previous: { title: "Fix the login page" } }, base);
-
-    const messages = homeserver.messagesIn(DEFAULT_ROOM);
-    expect(messages).toHaveLength(1);
-    expect(messages[0].body).toMatch(/done/i);
-    expect(messages[0].body).toContain("ACME-7");
-  });
-
-  it("ignores status changes other than becoming done", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({ status: "in_progress" })] });
-
-    await harness.emit("issue.updated", { status: "in_progress", _previous: { status: "todo" } }, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
-
-    expect(homeserver.sent).toHaveLength(0);
-  });
-
-  it("does not post the same event twice when Paperclip delivers it again", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issues: [issue({})] });
-    const base = { eventId: "event-1", companyId: COMPANY, entityType: "issue", entityId: "issue-1" };
-
-    await harness.emit("issue.created", {}, base);
-    await harness.emit("issue.created", {}, base);
-
-    expect(homeserver.sent).toHaveLength(1);
-  });
-});
-
 describe("other notifications", () => {
   it("asks for an approval, naming who requested it", async () => {
     const { harness, homeserver } = await setUp();
@@ -144,7 +74,7 @@ describe("other notifications", () => {
     expect(message.formatted_body).toContain('href="https://paperclip.example.com/ACME/approvals/appr-1"');
   });
 
-  it("reports a failed run with its agent, issue and error", async () => {
+  it("reports a failed run on an issue without a room with its agent, issue and error, in the project's room", async () => {
     const { harness, homeserver } = await setUp();
     harness.seed({ issues: [issue({ projectId: "proj-backend" })] });
 
@@ -178,21 +108,22 @@ describe("other notifications", () => {
 });
 
 describe("rooms", () => {
+  const budget = (harness: TestHarness) =>
+    harness.emit("budget.incident.opened", { scopeType: "company", scopeId: COMPANY, amountObserved: 8_000, amountLimit: 10_000 }, { companyId: COMPANY, entityType: "budget_incident", entityId: "inc-1" });
+
   it("posts to a room given as an alias", async () => {
     const { harness, homeserver } = await setUp({ ...config, defaultRoom: "#general:example.com" });
     homeserver.aliases.set("#general:example.com", "!general");
-    harness.seed({ issues: [issue({})] });
 
-    await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
+    await budget(harness);
 
     expect(homeserver.messagesIn("!general")).toHaveLength(1);
   });
 
   it("sends nothing when no room is set", async () => {
     const { harness, homeserver } = await setUp({ homeserverUrl: HOMESERVER, accessToken: "token-ref" });
-    harness.seed({ issues: [issue({})] });
 
-    await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: "issue-1" });
+    await budget(harness);
 
     expect(homeserver.sent).toHaveLength(0);
   });

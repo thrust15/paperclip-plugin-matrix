@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
-import { handleReaction } from "./decisions.js";
+import { handleReaction, updateInteractionMessages } from "./decisions.js";
+import { openMissingRooms } from "./issue-rooms.js";
 import { connect, errorMessage, NOT_CONFIGURED, request, whoAmI, type Bot } from "./matrix.js";
 import { handleInvite, handleRoomEvent, type InviteEvent, type RoomEvent } from "./threads.js";
 
@@ -111,6 +112,17 @@ export function startSync(ctx: PluginContext, companyId: string) {
     status.running = false;
   }
 
+  // Runs beside the loop, so replies are read meanwhile. Rooms it has already opened are left as they are.
+  async function catchUp() {
+    try {
+      const matrix = await connect(ctx, companyId);
+      if (matrix) await openMissingRooms(ctx, matrix, companyId, () => stopping.signal.aborted, (issueId) => updateInteractionMessages(ctx, matrix, companyId, issueId));
+    } catch (error) {
+      ctx.logger.warn("Could not look for issues without a Matrix room", { companyId, error: errorMessage(error) });
+    }
+  }
+
   const done = outsideInvocation(run);
+  void outsideInvocation(catchUp);
   loops.set(companyId, { stop: () => stopping.abort(), status, done });
 }

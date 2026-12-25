@@ -4,6 +4,7 @@ import { createTestHarness, type TestHarness } from "@paperclipai/plugin-sdk/tes
 import manifest from "../src/manifest.js";
 import plugin from "../src/worker.js";
 import { FakeHomeserver, HOMESERVER } from "./fake-homeserver.js";
+import { restrictState } from "./scoped-state.js";
 
 const COMPANY = "co-1";
 const ROOM = "!general";
@@ -66,8 +67,9 @@ const question = {
   },
 } as Interaction;
 
-async function setUp(role = "member") {
+async function setUp(role = "member", beforeStart?: (harness: TestHarness) => Promise<void>) {
   const homeserver = new FakeHomeserver().install();
+  homeserver.setMembership(ROOM, ALICE, "join");
   const harness = createTestHarness({ manifest, config });
   harness.seed({
     companies: [{ id: COMPANY, name: "Acme", issuePrefix: "ACME" } as Company],
@@ -76,8 +78,10 @@ async function setUp(role = "member") {
     approvals: [approval],
     accessMembers: [member("user-alice", role)],
   });
+  await beforeStart?.(harness);
+  const duringCall = restrictState(harness);
   await plugin.definition.setup(harness.ctx);
-  await plugin.definition.onConfigChanged?.(config, { companyId: COMPANY });
+  await duringCall(async () => plugin.definition.onConfigChanged?.(config, { companyId: COMPANY }));
   await homeserver.read();
   await linkAlice(harness, homeserver);
   return { harness, homeserver };
@@ -99,8 +103,8 @@ async function linkAlice(harness: TestHarness, homeserver: FakeHomeserver) {
   await homeserver.read();
 }
 
-async function react(homeserver: FakeHomeserver, sender: string, eventId: string, key: string) {
-  homeserver.deliver(ROOM, { type: "m.reaction", sender, event_id: nextId(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key } } });
+async function react(homeserver: FakeHomeserver, sender: string, eventId: string, key: string, room = ROOM) {
+  homeserver.deliver(room, { type: "m.reaction", sender, event_id: nextId(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key } } });
   await homeserver.read();
 }
 
@@ -183,43 +187,84 @@ describe("approvals", () => {
 });
 
 describe("agents' requests", () => {
-  it("posts a pending confirmation in the issue's thread when the agent's run ends, and accepts it on a tick", async () => {
+  // What the bot posted in the issue's room, without the introduction that opens it.
+  const posts = (homeserver: FakeHomeserver) => homeserver.messageEventsIn(homeserver.issueRooms()[0].roomId).slice(1);
+
+  it("posts a pending confirmation in the issue's room when the agent's run ends, and accepts it on a tick", async () => {
     const { harness, homeserver } = await setUp();
     harness.seed({ issueInteractions: [confirmation()] });
 
     await runFinished(harness);
-    const posted = notices(homeserver)[0];
+    expect(homeserver.issueRooms()).toEqual([expect.objectContaining({ body: expect.objectContaining({ invite: [ALICE] }) })]);
+    const [posted] = posts(homeserver);
     expect(posted.content.body).toContain("Deploy to production?");
-    await react(homeserver, ALICE, posted.eventId, "✅");
+    await react(homeserver, ALICE, posted.eventId, "✅", posted.roomId);
 
     const [interaction] = await harness.ctx.issues.listInteractions("issue-1", COMPANY);
-    expect(interaction.status).toBe("accepted");
-    const edit = notices(homeserver).at(-1)!.content;
+    expect(interaction).toMatchObject({ status: "accepted" });
+    const edit = posts(homeserver).at(-1)!.content;
     expect(edit["m.relates_to"]).toEqual({ rel_type: "m.replace", event_id: posted.eventId });
     expect((edit["m.new_content"] as { body: string }).body).toContain("Accepted");
+    expect(notices(homeserver)).toHaveLength(0);
   });
 
-  it("posts a question with its numbered options, once, and asks for a reply", async () => {
+  it("posts a question with its numbered options, once, and asks for an answer in the room", async () => {
     const { harness, homeserver } = await setUp();
     harness.seed({ issueInteractions: [question] });
 
     await runFinished(harness);
     await runFinished(harness);
 
-    expect(notices(homeserver)).toHaveLength(1);
-    const { body } = notices(homeserver)[0].content;
-    expect(body).toContain("Which browser breaks?\n1. Safari\n2. Firefox");
-    expect(body).toContain("Reply in this thread");
-    // A reply is the only way to answer, so the bot offers no reactions on a question.
-    expect(homeserver.reactions()).not.toContainEqual(expect.objectContaining({ event_id: notices(homeserver)[0].eventId }));
+    const posted = posts(homeserver);
+    expect(posted).toHaveLength(1);
+    expect(posted[0].content.body).toContain("Which browser breaks?\n1. Safari\n2. Firefox");
+    expect(posted[0].content.body).toContain("in this room");
+    // Writing is the only way to answer, so the bot offers no reactions on a question.
+    expect(homeserver.reactions()).not.toContainEqual(expect.objectContaining({ event_id: posted[0].eventId }));
   });
 
-  it("does not post requests that were resolved before the plugin saw them", async () => {
+  it("opens no room for requests that were resolved before the plugin saw them, or that are for an agent", async () => {
     const { harness, homeserver } = await setUp();
-    harness.seed({ issueInteractions: [confirmation({ status: "accepted" })] });
+    harness.seed({ issueInteractions: [confirmation({ status: "expired" }), confirmation({ id: "interaction-3", addresseeAgentId: "agent-1" })] });
 
     await runFinished(harness);
 
-    expect(notices(homeserver)).toHaveLength(0);
+    expect(homeserver.created).toHaveLength(0);
+  });
+
+  it("invites back a person who left the room when there is a new question, but not for other news", async () => {
+    const { harness, homeserver } = await setUp();
+    harness.seed({ issueInteractions: [confirmation()] });
+    await runFinished(harness);
+    const { roomId } = homeserver.issueRooms()[0];
+    homeserver.setMembership(roomId, ALICE, "leave");
+
+    await harness.emit("agent.run.failed", { runId: "run-2", agentId: "agent-1", issueId: "issue-1", error: "boom" }, { companyId: COMPANY, entityType: "heartbeat_run", entityId: "run-2" });
+    expect(homeserver.members.get(roomId)?.get(ALICE)).toBe("leave");
+
+    harness.seed({ issueInteractions: [confirmation({ id: "interaction-4" })] });
+    await runFinished(harness);
+    expect(homeserver.members.get(roomId)?.get(ALICE)).toBe("invite");
+  });
+
+  it("posts a confirmation still waiting in an old thread again in the room, and says so in the thread", async () => {
+    const { harness, homeserver } = await setUp("member", async (harness) => {
+      harness.seed({ issueInteractions: [confirmation()] });
+      await harness.ctx.state.set({ scopeKind: "issue", scopeId: "issue-1", stateKey: "matrixThread" }, { roomId: ROOM, eventId: "$old-thread" });
+      await harness.ctx.state.set(
+        { scopeKind: "issue", scopeId: "issue-1", namespace: "interaction-messages", stateKey: "interaction-1" },
+        { roomId: ROOM, eventId: "$old-question", status: "pending" },
+      );
+    });
+
+    await runFinished(harness);
+    await runFinished(harness);
+
+    expect(posts(homeserver)).toHaveLength(1);
+    const [pointer, edit] = notices(homeserver).map((event) => event.content);
+    expect(pointer["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: "$old-thread" });
+    expect(edit["m.relates_to"]).toEqual({ rel_type: "m.replace", event_id: "$old-question" });
+    await react(homeserver, ALICE, posts(homeserver)[0].eventId, "✅", homeserver.issueRooms()[0].roomId);
+    expect((await harness.ctx.issues.listInteractions("issue-1", COMPANY))[0].status).toBe("accepted");
   });
 });

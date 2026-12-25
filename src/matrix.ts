@@ -5,7 +5,8 @@ export const NOT_CONFIGURED = "Set the homeserver address and access token in th
 
 export type Matrix = {
   homeserverUrl: string;
-  token: string;
+  // Looks up the bot's token the first time it is needed, so an event that leads to no message costs none.
+  token: () => Promise<string>;
   // Paperclip's own address for links in messages, without a trailing slash. Null when not set.
   paperclipUrl: string | null;
   // A room ID (!abc) or alias (#name:server), as typed in the settings.
@@ -24,16 +25,33 @@ function trimmed(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+// Paperclip lets a plugin look up secrets 30 times a minute, and a busy minute has more events than that.
+// It gives only this message to recognise the limit by. Waiting is better than losing the news.
+const SECRET_LIMIT = /rate limit exceeded/i;
+const SECRET_RETRY_MS = 5_000;
+const SECRET_ATTEMPTS = 25;
+
+async function resolveToken(ctx: PluginContext, companyId: string, secret: EnvSecretRefBinding): Promise<string> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await ctx.secrets.resolve(secret, { companyId, configPath: "accessToken" });
+    } catch (error) {
+      if (attempt === SECRET_ATTEMPTS || !SECRET_LIMIT.test(errorMessage(error))) throw error;
+      await sleep(SECRET_RETRY_MS);
+    }
+  }
+}
+
 export async function connect(ctx: PluginContext, companyId: string): Promise<Matrix | null> {
   const config = await ctx.config.get(companyId);
   const homeserverUrl = trimmed(config.homeserverUrl)?.replace(/\/+$/, "");
   if (!homeserverUrl || !config.accessToken) return null;
 
-  // Resolve the token on every call: Paperclip forbids caching secret values.
-  const token = await ctx.secrets.resolve(config.accessToken as EnvSecretRefBinding, { companyId, configPath: "accessToken" });
+  // Kept no longer than this connection, which serves one event: Paperclip forbids caching secret values.
+  let token: Promise<string> | null = null;
   return {
     homeserverUrl,
-    token,
+    token: () => (token ??= resolveToken(ctx, companyId, config.accessToken as EnvSecretRefBinding)),
     paperclipUrl: trimmed(config.paperclipUrl)?.replace(/\/+$/, "") ?? null,
     defaultRoom: trimmed(config.defaultRoom),
     defaultAgent: trimmed(config.defaultAgent),
@@ -41,17 +59,27 @@ export async function connect(ctx: PluginContext, companyId: string): Promise<Ma
   };
 }
 
-type RequestOptions = { method?: string; body?: unknown };
+// A refusal by the homeserver. `errcode` is Matrix's name for the reason, such as M_ROOM_IN_USE.
+export class MatrixError extends Error {
+  constructor(status: number, readonly errcode: string | undefined, error: string | undefined) {
+    super(`Matrix answered HTTP ${status}${errcode ? `: ${errcode} ${error ?? ""}` : ""}`);
+  }
+}
 
-// Homeservers limit how fast an account may send, and say how long to wait before trying again.
-// A longer wait than this fails the request instead of holding up everything behind it.
-const MAX_RATE_LIMIT_WAIT_MS = 10_000;
-const MAX_ATTEMPTS = 3;
+type RequestOptions = { method?: string; body?: unknown; maxWaitMs?: number };
+
+// Homeservers limit how fast an account may send, and say how long to wait before trying again. After a
+// burst, Synapse allows one message per five seconds, so a few new rooms in a row need some patience.
+// A longer wait than this fails the request.
+const MAX_RATE_LIMIT_WAIT_MS = 60_000;
+const MAX_ATTEMPTS = 10;
+// New rooms have a limit of their own: after ten at once, Synapse allows about one a minute.
+const MAX_ROOM_WAIT_MS = 5 * 60_000;
 
 // Calls the Matrix client-server API and returns the parsed JSON body. Matrix reports errors as
 // JSON with `errcode` and `error`, so those become the thrown message.
 export async function request<T>(ctx: PluginContext, matrix: Matrix, path: string, options: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json", Authorization: `Bearer ${matrix.token}` };
+  const headers: Record<string, string> = { Accept: "application/json", Authorization: `Bearer ${await matrix.token()}` };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   const url = `${matrix.homeserverUrl}/_matrix/client/v3${path}`;
   const init = { method: options.method ?? "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) };
@@ -63,12 +91,12 @@ export async function request<T>(ctx: PluginContext, matrix: Matrix, path: strin
       : await ctx.http.fetch(url, init);
     const body = (await response.json().catch(() => ({}))) as T & { errcode?: string; error?: string; retry_after_ms?: number };
     const wait = body.retry_after_ms ?? 1000;
-    if (response.status === 429 && attempt < MAX_ATTEMPTS && wait <= MAX_RATE_LIMIT_WAIT_MS) {
+    if (response.status === 429 && attempt < MAX_ATTEMPTS && wait <= (options.maxWaitMs ?? MAX_RATE_LIMIT_WAIT_MS)) {
       await sleep(wait);
       continue;
     }
     if (!response.ok) {
-      throw new Error(`Matrix answered HTTP ${response.status}${body.errcode ? `: ${body.errcode} ${body.error ?? ""}` : ""}`);
+      throw new MatrixError(response.status, body.errcode, body.error);
     }
     return body;
   }
@@ -93,6 +121,42 @@ export async function whoAmI(ctx: PluginContext, matrix: Matrix): Promise<Bot> {
 
 export async function joinRoom(ctx: PluginContext, matrix: Matrix, room: string): Promise<void> {
   await request(ctx, matrix, `/join/${encodeURIComponent(room)}`, { method: "POST", body: {} });
+}
+
+// Creates a room with an alias, or returns the room that already has that alias. Matrix has no
+// transaction ID for creating rooms; the alias does that job, so asking twice gives one room.
+export async function openRoom(ctx: PluginContext, matrix: Matrix, aliasName: string, serverName: string, body: Record<string, unknown>): Promise<string> {
+  try {
+    const { room_id } = await request<{ room_id: string }>(ctx, matrix, "/createRoom", {
+      method: "POST",
+      body: { visibility: "private", preset: "private_chat", room_alias_name: aliasName, ...body },
+      maxWaitMs: MAX_ROOM_WAIT_MS,
+    });
+    return room_id;
+  } catch (error) {
+    if (!(error instanceof MatrixError) || error.errcode !== "M_ROOM_IN_USE") throw error;
+    return roomIdOf(ctx, matrix, `#${aliasName}:${serverName}`);
+  }
+}
+
+export async function setRoomState(ctx: PluginContext, matrix: Matrix, roomId: string, type: string, stateKey: string, content: unknown): Promise<void> {
+  const path = `/rooms/${encodeURIComponent(roomId)}/state/${type}/${encodeURIComponent(stateKey)}`;
+  await request(ctx, matrix, path, { method: "PUT", body: content });
+}
+
+// A person's membership of a room: "join", "invite", "leave", "ban", or null if they were never in it.
+export async function membership(ctx: PluginContext, matrix: Matrix, roomId: string, matrixUserId: string): Promise<string | null> {
+  const path = `/rooms/${encodeURIComponent(roomId)}/state/m.room.member/${encodeURIComponent(matrixUserId)}`;
+  try {
+    return (await request<{ membership: string }>(ctx, matrix, path)).membership;
+  } catch (error) {
+    if (error instanceof MatrixError && error.errcode === "M_NOT_FOUND") return null;
+    throw error;
+  }
+}
+
+export async function invite(ctx: PluginContext, matrix: Matrix, roomId: string, matrixUserId: string): Promise<void> {
+  await request(ctx, matrix, `/rooms/${encodeURIComponent(roomId)}/invite`, { method: "POST", body: { user_id: matrixUserId } });
 }
 
 export type SentEvent = { roomId: string; eventId: string };

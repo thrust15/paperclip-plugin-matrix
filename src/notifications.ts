@@ -1,44 +1,53 @@
 import type { PluginContext, PluginEvent } from "@paperclipai/plugin-sdk";
 import { approvalCreated, approvalDecided, updateInteractionMessages } from "./decisions.js";
 import { connect, errorMessage, sendNotice, type Matrix } from "./matrix.js";
-import { agentName, escapeHtml, issueLabel, issueThread, markdownToHtml, notice, pageUrl, postAboutIssue, roomFor, transactionId, type Notice } from "./messages.js";
+import { commentTransactionId, ensureIssueRoom, isClosed, postAboutIssue, refreshIssueRoom } from "./issue-rooms.js";
+import { agentCommentNotice, agentName, issueLabel, notice, pageUrl, roomFor, transactionId, type Notice } from "./messages.js";
 import { MESSAGE_ORIGIN } from "./threads.js";
 
 // Long run errors, such as stack traces, would bury the room; the full error is in Paperclip.
 const MAX_ERROR_LENGTH = 300;
-// Well under Matrix's 64 KiB limit on an event, and about a screenful.
-const MAX_COMMENT_LENGTH = 4000;
 
 function dollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
 async function post(ctx: PluginContext, matrix: Matrix, event: PluginEvent, projectId: string | null, message: Notice) {
-  const room = await roomFor(ctx, matrix, projectId);
+  const room = await roomFor(ctx, matrix, event.companyId, projectId);
   if (room) await sendNotice(ctx, matrix, room, transactionId(event), message);
 }
 
-// Issues asked for from Matrix are announced in their own thread when the plugin creates them.
+// A new issue that involves someone gets its room, whose first message introduces the issue. Issues
+// asked for from Matrix get theirs when the plugin creates them.
 async function issueCreated(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
   const issue = event.entityId ? await ctx.issues.get(event.entityId, event.companyId) : null;
   if (!issue || issue.originKind === MESSAGE_ORIGIN) return;
-  const agent = await agentName(ctx, issue.assigneeAgentId, event.companyId);
-  const summary = `New issue: ${issueLabel(issue)}${agent ? `, assigned to ${agent}` : ""}`;
-  const link = await pageUrl(ctx, matrix, event.companyId, `issues/${issue.identifier ?? issue.id}`);
-  await postAboutIssue(ctx, matrix, event.companyId, issue, transactionId(event), notice(summary, link));
+  await ensureIssueRoom(ctx, matrix, event.companyId, issue.id);
 }
 
-// issue.updated lists the fields that changed, with their old values under `_previous`. Only the
-// change into done is news; later edits to a done issue are not.
-async function issueUpdated(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
-  const payload = event.payload as { status?: string; _previous?: { status?: string } };
-  const previousStatus = payload._previous?.status;
-  if (payload.status !== "done" || !previousStatus || previousStatus === "done") return;
+const CLOSED_NEWS: Partial<Record<string, string>> = { done: "Done", cancelled: "Cancelled" };
 
-  const issue = event.entityId ? await ctx.issues.get(event.entityId, event.companyId) : null;
-  if (!issue) return;
-  const link = await pageUrl(ctx, matrix, event.companyId, `issues/${issue.identifier ?? issue.id}`);
-  await postAboutIssue(ctx, matrix, event.companyId, issue, transactionId(event), notice(`Done: ${issueLabel(issue)}`, link));
+// issue.updated lists the fields that changed, with their old values under `_previous`. Closing and
+// reopening are news. Other changes only matter to the room itself: its name, and who is in it.
+async function issueUpdated(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
+  const { entityId: issueId, companyId } = event;
+  if (!issueId) return;
+  const payload = event.payload as { status?: string; assigneeUserId?: string | null; _previous?: { status?: string } };
+  const previousStatus = payload._previous?.status;
+  const closed = payload.status ? CLOSED_NEWS[payload.status] : undefined;
+  const reopened = Boolean(payload.status && !closed && previousStatus && CLOSED_NEWS[previousStatus]);
+
+  if ((closed && previousStatus && previousStatus !== payload.status) || reopened) {
+    const issue = await ctx.issues.get(issueId, companyId);
+    if (!issue) return;
+    const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);
+    const news = notice(`${reopened ? "Reopened" : closed}: ${issueLabel(issue)}`, link);
+    await postAboutIssue(ctx, matrix, companyId, issueId, transactionId(event), news, { recall: reopened && !isClosed(issue) });
+  } else if (payload.assigneeUserId) {
+    await ensureIssueRoom(ctx, matrix, companyId, issueId);
+  } else {
+    await refreshIssueRoom(ctx, matrix, companyId, issueId);
+  }
 }
 
 async function runFailed(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
@@ -50,12 +59,10 @@ async function runFailed(ctx: PluginContext, matrix: Matrix, event: PluginEvent)
   const link = payload.agentId && payload.runId
     ? await pageUrl(ctx, matrix, event.companyId, `agents/${payload.agentId}/runs/${payload.runId}`)
     : null;
-  if (!issue) {
-    await post(ctx, matrix, event, null, notice(summary, link));
-    return;
-  }
-  await postAboutIssue(ctx, matrix, event.companyId, issue, transactionId(event), notice(summary, link));
-  await updateInteractionMessages(ctx, matrix, event.companyId, issue.id);
+  // A failure on an issue without a room is still worth knowing, so it goes to the shared room.
+  const posted = issue && (await postAboutIssue(ctx, matrix, event.companyId, issue.id, transactionId(event), notice(summary, link)));
+  if (!posted) await post(ctx, matrix, event, issue?.projectId ?? null, notice(summary, link));
+  if (issue) await updateInteractionMessages(ctx, matrix, event.companyId, issue.id);
 }
 
 // Agents ask questions and request confirmations during their runs, and Paperclip sends no event
@@ -66,28 +73,24 @@ async function runFinished(ctx: PluginContext, matrix: Matrix, event: PluginEven
   if (issueId) await updateInteractionMessages(ctx, matrix, event.companyId, issueId);
 }
 
-// Agents' comments go to the issue's thread, so a conversation started in Matrix can carry on
-// there. Comments copied from Matrix are recorded as the plugin's, so they are not posted back, and
-// comments people write in Paperclip stay in Paperclip. An issue without a thread gets none.
+// Agents' comments go to the issue's room. Comments copied from Matrix are recorded as the plugin's, so
+// they are not posted back. Comments people write in Paperclip stay in Paperclip, but commenting
+// involves them in the issue, so it gets a room.
 async function commentCreated(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
-  if (event.actorType !== "agent" || !event.entityId) return;
-  const thread = await issueThread(ctx, event.entityId);
-  if (!thread) return;
+  const issueId = event.entityId;
+  if (!issueId) return;
+  if (event.actorType === "user") {
+    await ensureIssueRoom(ctx, matrix, event.companyId, issueId);
+    return;
+  }
+  if (event.actorType !== "agent") return;
 
   // The event carries only the start of the comment.
   const { commentId, identifier } = event.payload as { commentId?: string; identifier?: string | null };
-  const comments = await ctx.issues.listComments(event.entityId, event.companyId);
-  const comment = comments.find((candidate) => candidate.id === commentId);
+  const comment = (await ctx.issues.listComments(issueId, event.companyId)).find((candidate) => candidate.id === commentId);
   if (!comment) return;
-
-  const agent = (await agentName(ctx, comment.authorAgentId, event.companyId)) ?? "An agent";
-  const cut = comment.body.length > MAX_COMMENT_LENGTH;
-  const body = cut ? `${comment.body.slice(0, MAX_COMMENT_LENGTH)}…` : comment.body;
-  const link = cut ? await pageUrl(ctx, matrix, event.companyId, `issues/${identifier ?? event.entityId}`) : null;
-
-  const text = `${agent}:\n${body}${link ? `\n\nThe rest is in Paperclip: ${link}` : ""}`;
-  const html = `<strong>${escapeHtml(agent)}:</strong>${markdownToHtml(body)}${link ? `<p><a href="${escapeHtml(link)}">Read the rest in Paperclip</a></p>` : ""}`;
-  await sendNotice(ctx, matrix, thread.roomId, transactionId(event), { text, html }, thread.eventId);
+  const news = await agentCommentNotice(ctx, matrix, event.companyId, { id: issueId, identifier: identifier ?? null }, comment);
+  await postAboutIssue(ctx, matrix, event.companyId, issueId, commentTransactionId(comment.id), news);
 }
 
 // Paperclip opens an incident when spending crosses a budget's warning level, and again when it

@@ -48,8 +48,9 @@ const manifest: PaperclipPluginManifestV1 = {
         description: "The address of your Matrix homeserver, for example https://matrix.example.com",
       },
       accessToken: {
-        // The secret picker stores { type: "secret_ref", secretId, version? }, not the token itself.
-        type: "object",
+        // The secret picker stores a reference to the secret, not the token itself. Paperclip 2026.1214
+        // validates that reference as a string; declared as an object, saving the settings always failed.
+        type: "string",
         format: "secret-ref",
         title: "Bot access token",
         description: "The Matrix bot account's access token, stored as a Paperclip secret",
@@ -58,7 +59,7 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "string",
         title: "Room",
         description:
-          "Where the bot posts, as a room ID (!abc…) or alias (#name:server). Invite the bot first. Encrypted rooms are not supported. A project can have its own room, set in the project's Matrix tab.",
+          "Where approvals, budget warnings and other news go that does not belong in an issue's own room, as a room ID (!abc…) or alias (#name:server). Invite the bot first. Encrypted rooms are not supported. A project can have its own room, set in the project's Matrix tab.",
       },
       defaultAgent: {
         type: "string",

@@ -13,8 +13,8 @@ importers:
         version: 19.3.1
     devDependencies:
       '@paperclipai/plugin-sdk':
-        specifier: 2026.1023.0
-        version: 2026.1023.0(react@19.3.1)
+        specifier: 2026.1214.0
+        version: 2026.1214.0(react@19.3.1)
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
@@ -202,8 +202,8 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  '@paperclipai/plugin-sdk@2026.1023.0':
-    resolution: {integrity: sha512-n0kNdEbFekD675ElKOhbV4wYowcxpwCNU8/Jtkl2WeAqIVgdxUyih4i9pAcbiIX67e21Jzpl1jMSgIjKZ5VIvw==}
+  '@paperclipai/plugin-sdk@2026.1214.0':
+    resolution: {integrity: sha512-i8FX4DfadOz7GlvV6tonh31PsAHwIxyVgkmlw8FgHiqImzKzchruQgliQ2ZjjSzqkTuwFGqEv5kycqp6MGZ7vA==}
     engines: {node: '>=24.11.0'}
     hasBin: true
     peerDependencies:
@@ -212,8 +212,8 @@ packages:
       react:
         optional: true
 
-  '@paperclipai/shared@2026.1023.0':
-    resolution: {integrity: sha512-IWW78idhIw2MDM41tznnN83Fi/O8WlTIS6Sa6eoQYG1COQDEXaTTKsRO7+ekDd0DhNDuPNpi5Dzrc4ocUREmWQ==}
+  '@paperclipai/shared@2026.1214.0':
+    resolution: {integrity: sha512-TrywwTZdwqXHL294ZmPKw+Jebzbew6+V6pYWQX8XsMZbWyv02AVji99K07a2Fw7Qoo5h1Pe6FPlUr5eBKn0yNQ==}
     engines: {node: '>=24.11.0'}
 
   '@rollup/rollup-android-arm-eabi@4.65.1':
@@ -723,14 +723,14 @@ snapshots:
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     optional: true
 
-  '@paperclipai/plugin-sdk@2026.1023.0(react@19.3.1)':
+  '@paperclipai/plugin-sdk@2026.1214.0(react@19.3.1)':
     dependencies:
-      '@paperclipai/shared': 2026.1023.0
+      '@paperclipai/shared': 2026.1214.0
       zod: 4.6.7
     optionalDependencies:
       react: 19.3.1
 
-  '@paperclipai/shared@2026.1023.0':
+  '@paperclipai/shared@2026.1214.0':
     dependencies:
       three: 0.185.1
       zod: 4.6.7

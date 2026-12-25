@@ -1,13 +1,14 @@
 import type { PluginContext, PluginEvent } from "@paperclipai/plugin-sdk";
 import { linkedMatrixUser, linkedUser } from "./links.js";
 import { editNotice, errorMessage, sendNotice, sendReaction, type Matrix, type SentEvent } from "./matrix.js";
-import { agentName, issueThread, multiLineNotice, notice, pageUrl, postAboutIssue, transactionId } from "./messages.js";
+import { ensureIssueRoom, postAboutIssue } from "./issue-rooms.js";
+import { agentName, issueThread, multiLineNotice, notice, pageUrl, transactionId } from "./messages.js";
 import type { RoomEvent } from "./threads.js";
 
 // Approvals, and agents' questions and confirmation requests (Paperclip's "interactions"). A linked
 // person approves or rejects by reacting to the bot's message with a tick or a cross; Paperclip
-// checks they could have decided it in its web page. Questions are answered by replying in the
-// issue's thread, which becomes a comment: Paperclip does not let plugins submit answers.
+// checks they could have decided it in its web page. Questions are answered by writing in the
+// issue's room, which becomes a comment: Paperclip does not let plugins submit answers.
 
 const APPROVE = "✅";
 const REJECT = "❌";
@@ -43,8 +44,8 @@ const reactionTargetKey = (companyId: string, eventId: string) =>
   ({ scopeKind: "company", scopeId: companyId, namespace: "reaction-targets", stateKey: eventId }) as const;
 const approvalMessageKey = (companyId: string, approvalId: string) =>
   ({ scopeKind: "company", scopeId: companyId, namespace: "approval-messages", stateKey: approvalId }) as const;
-const interactionMessageKey = (issueId: string, interactionId: string) =>
-  ({ scopeKind: "issue", scopeId: issueId, namespace: "interaction-messages", stateKey: interactionId }) as const;
+const interactionMessageKey = (companyId: string, interactionId: string) =>
+  ({ scopeKind: "company", scopeId: companyId, namespace: "interaction-messages", stateKey: interactionId }) as const;
 
 // Paperclip gives plugins no names for people, so a person is shown by their linked Matrix account.
 // Returns "" when no person is known.
@@ -123,30 +124,40 @@ function pendingLines(interaction: IssueThreadInteraction, agent: string): strin
         const choices = question.options.filter((option) => !option.freeText);
         choices.forEach((option, index) => lines.push(`${index + 1}. ${option.label}${option.description ? `: ${option.description}` : ""}`));
       }
-      return [...lines, "", "Reply in this thread to answer."];
+      return [...lines, "", "Write your answer in this room."];
     }
     default:
       return [`${agent} needs your input: ${interactionTitle(interaction)}`, "Answer in Paperclip."];
   }
 }
 
-// Posts the issue's pending interactions in its thread, and edits the messages of those that have
-// since been answered. Interactions resolved before the plugin saw them are not posted.
+// Posts the issue's pending interactions in its room, and edits the messages of those that have since
+// been answered. Interactions resolved before the plugin saw them are not posted. One still pending in
+// a thread, from before the issue had a room, is posted again in the room.
 export async function updateInteractionMessages(ctx: PluginContext, matrix: Matrix, companyId: string, issueId: string) {
   const issue = await ctx.issues.get(issueId, companyId);
   if (!issue) return;
-  for (const interaction of await ctx.issues.listInteractions(issueId, companyId)) {
-    const key = interactionMessageKey(issueId, interaction.id);
-    const message = (await ctx.state.get(key)) as InteractionMessage | null;
+  const interactions = await ctx.issues.listInteractions(issueId, companyId);
+  const room = interactions.some((interaction) => interaction.status === "pending") ? await ensureIssueRoom(ctx, matrix, companyId, issueId) : null;
+  for (const interaction of interactions) {
+    const key = interactionMessageKey(companyId, interaction.id);
+    const saved = (await ctx.state.get(key)) as InteractionMessage | null;
+    const elsewhere = saved && room && interaction.status === "pending" && saved.roomId !== room.roomId ? saved : null;
+    const message = elsewhere ? null : saved;
     if (message?.status === interaction.status || (!message && interaction.status !== "pending")) continue;
 
     const agent = (await agentName(ctx, interaction.createdByAgentId, companyId)) ?? "An agent";
     const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);
     if (!message) {
-      const sent = await postAboutIssue(ctx, matrix, companyId, issue, `interaction-${interaction.id}`, multiLineNotice(pendingLines(interaction, agent), link));
+      const txnId = `interaction-${interaction.id}${elsewhere ? "-room" : ""}`;
+      const sent = await postAboutIssue(ctx, matrix, companyId, issueId, txnId, multiLineNotice(pendingLines(interaction, agent), link), { recall: true });
       if (!sent) return;
       await ctx.state.set(key, { ...sent, status: interaction.status } satisfies InteractionMessage);
       if (interaction.kind === "request_confirmation") await offerReactions(ctx, matrix, companyId, sent, { issueId, interactionId: interaction.id });
+      if (elsewhere) {
+        const moved = notice(`${agent} asked: ${interactionTitle(interaction)}\nThis is now in the issue's own room.`, link);
+        await editNotice(ctx, matrix, elsewhere, `interaction-${interaction.id}-moved`, moved);
+      }
     } else {
       const outcome = INTERACTION_OUTCOMES[interaction.status] ?? interaction.status;
       const resolver = await byWhom(ctx, companyId, interaction.resolvedByUserId);
@@ -185,8 +196,9 @@ export async function handleReaction(ctx: PluginContext, matrix: Matrix, company
     // Paperclip refuses people who could not decide this in its web page, such as viewers. Saying why
     // in the room is the only way the person learns their reaction did nothing.
     const verb = !approve ? "reject" : "approvalId" in target ? "approve" : "accept";
-    const thread = "issueId" in target ? await issueThread(ctx, target.issueId) : null;
+    const thread = "issueId" in target ? await issueThread(ctx, companyId, target.issueId) : null;
+    const threadRoot = thread?.roomId === roomId ? thread.eventId : undefined;
     const reason = notice(`${event.sender} could not ${verb}: ${errorMessage(error)}`, null);
-    await sendNotice(ctx, matrix, roomId, `refused-${event.event_id}`, reason, thread?.eventId);
+    await sendNotice(ctx, matrix, roomId, `refused-${event.event_id}`, reason, threadRoot);
   }
 }

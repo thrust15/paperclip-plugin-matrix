@@ -26,6 +26,12 @@ export async function linkedMatrixUser(ctx: PluginContext, companyId: string, us
   return ((await ctx.state.get(matrixByUserKey(companyId, userId))) as string | null) ?? null;
 }
 
+// Everyone with a linked account among these Matrix users.
+export async function linkedAmong(ctx: PluginContext, companyId: string, matrixUserIds: string[]): Promise<string[]> {
+  const users = await Promise.all(matrixUserIds.map((id) => linkedUser(ctx, companyId, id)));
+  return matrixUserIds.filter((_, index) => users[index]);
+}
+
 export async function startLink(ctx: PluginContext, companyId: string, userId: string, matrixUserId: string) {
   if (!/^@[^:\s]+:\S+$/.test(matrixUserId)) throw new Error("Enter a Matrix ID such as @alice:example.com.");
   const code = String(randomInt(100_000, 1_000_000));

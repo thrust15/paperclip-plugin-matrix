@@ -100,7 +100,7 @@ function MatrixAccount({ companyId }: { companyId: string }) {
       {linked && (
         <>
           <p style={styles.text}>
-            Linked to <span style={styles.code}>{linked}</span>. Your replies in issue threads become your comments.
+            Linked to <span style={styles.code}>{linked}</span>. What you write in an issue's room becomes your comment.
           </p>
           <div style={styles.row}>
             <button type="button" style={styles.button} onClick={remove}>
@@ -111,7 +111,7 @@ function MatrixAccount({ companyId }: { companyId: string }) {
       )}
       {linked === null && !pending && (
         <>
-          <p style={styles.muted}>Link your Matrix account so your replies in issue threads become your comments.</p>
+          <p style={styles.muted}>Link your Matrix account to be invited to the rooms of issues that involve you, and to comment from there.</p>
           <div style={styles.row}>
             <input
               style={styles.input}
@@ -198,7 +198,7 @@ export function ProjectRoomTab({ context }: PluginDetailTabProps) {
         Matrix room for this project
       </label>
       <p style={styles.muted}>
-        News about this project's issues goes here, and people can ask for work by mentioning the bot here. To offer
+        Budget warnings for this project and failed runs on issues without a room of their own go here, and people can ask for work by mentioning the bot here. To offer
         another room, invite the bot to it first.
       </p>
       <select id="matrix-project-room" style={styles.input} value={data.selected ?? ""} onChange={(event) => void choose(event.target.value)}>

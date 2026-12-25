@@ -6,19 +6,25 @@ agents for work from Matrix.
 
 ## What it does
 
-- Each issue gets one thread in its project's room, or in the default room. The bot posts there when
-  the issue is created, when an agent comments on it, when an agent's run on it fails, and when it is
-  done.
-- A linked person's reply in an issue's thread becomes their comment on the issue.
+- Each issue that involves you gets its own room, and the bot invites you to it. An issue involves you
+  when you created it, it is assigned to you, you commented on it, or an agent asks people something in
+  it. Issues only agents work on get no room. A chat with an agent gets a room too.
+- The bot posts in the issue's room when an agent comments on it, when an agent's run on it fails, and
+  when it is done, cancelled or reopened.
+- Whatever a linked person writes in an issue's room becomes their comment on the issue. No need to
+  reply to a message or use a thread.
+- The rooms of open issues are listed in a space called Paperclip. When an issue is closed, its room's
+  name gets a tick and it leaves the space; reopening the issue reverses that. The room itself stays.
 - Approvals appear in the default room. The bot adds a tick and a cross reaction to each one: a
   linked person selects the tick to approve or the cross to reject. The message then shows the
   decision and who made it, including decisions made in Paperclip.
-- When an agent asks for confirmation, the bot posts in the issue's thread with the same tick and
-  cross, to accept or reject. Answer an agent's question by replying in the thread.
+- When an agent asks for confirmation, the bot posts in the issue's room with the same tick and
+  cross, to accept or reject. Answer an agent's question by writing in the room. If you left the room,
+  the bot invites you back for a new question.
 - Mention the bot, or send it a direct message, and it creates an issue from your message. The
   issue goes to an agent mentioned as `@url-key` in the message, otherwise the project's lead agent
-  in a project's room, otherwise the default agent. The conversation carries on in your message's
-  thread.
+  in a project's room, otherwise the default agent. The bot answers with a link to the issue's
+  own room, where the conversation carries on.
 - `!clip status` shows open work, working agents and waiting approvals. `!clip issues` lists open
   issues, or only the project's issues in a project's room.
 - Budget warnings appear in the default room.
@@ -27,6 +33,19 @@ agents for work from Matrix.
 - A Matrix tab on each project picks the project's room from the rooms the bot is in.
 
 Only linked people can reply, decide, ask for work or use commands. The bot ignores everyone else.
+
+## Changes in this copy
+
+This is version 0.1.1 by [Thomas Elliott](https://github.com/thomas-elliott/paperclip-plugin-matrix)
+(MIT license), changed for one homelab:
+
+- A room for each issue that involves you, instead of a thread for each issue.
+- The bot token setting is accepted by Paperclip 2026.1214.
+- The bot's token is looked up only when there is something to send, and the plugin waits when Paperclip
+  or the homeserver says it goes too fast. Before, messages were lost at busy moments.
+- All state is kept for the company. Paperclip refuses the rest when the plugin reacts to a Matrix
+  message, which could stop such a reaction half-way. State from 0.1.1 is copied at the start and left
+  in place, so going back to 0.1.1 works.
 
 ## Limitations
 
@@ -37,6 +56,10 @@ Only linked people can reply, decide, ask for work or use commands. The bot igno
 - Everything is posted by one bot account, with the agent's name in the message. Agents do not have
   their own Matrix accounts.
 - Editing or deleting a message in Matrix does not change the comment or issue made from it.
+- Only text is passed on, not photos or files.
+- A question that names nobody is for all linked people in the default room, so stay in that room.
+- Homeservers limit how fast an account may post and open rooms. With Synapse's defaults, after about
+  ten new rooms at once the bot opens one a minute. It waits and carries on by itself.
 
 ## Install
 
@@ -82,7 +105,7 @@ Open the Matrix plugin's settings in Paperclip:
 | --- | --- |
 | Homeserver address | The homeserver's address, such as `https://matrix.example.com` |
 | Bot access token | The access token from step 1, added as a Paperclip secret |
-| Room | The default room, as a room ID (`!abc…`) or alias (`#name:example.com`). Approvals, budget warnings and issues outside a project's room go here |
+| Room | The default room, as a room ID (`!abc…`) or alias (`#name:example.com`). Approvals, budget warnings and failed runs on issues without their own room go here |
 | Default agent | Optional. The URL key or name of the agent that gets work asked for outside a project's room |
 | Homeserver is on a private network | Turn on if Paperclip reaches the homeserver at a private address, such as `192.168.x.x` or `10.x.x.x`. Paperclip blocks plugins from private addresses unless this is on |
 | Paperclip address | Optional. Paperclip's web address, such as `https://paperclip.example.com`, so messages link to it |

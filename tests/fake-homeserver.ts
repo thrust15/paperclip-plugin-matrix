@@ -9,6 +9,7 @@ export const BOT_USER = "@paperclip:example.com";
 export const BOT_NAME = "Paperclip";
 const API = `${HOMESERVER}/_matrix/client/v3`;
 
+type CreateRoom = { name?: string; topic?: string; room_alias_name?: string; invite?: string[]; creation_content?: { type?: string }; initial_state?: unknown[] };
 type Content = Record<string, unknown> & { body?: string; formatted_body?: string; msgtype?: string };
 export type SentEvent = { roomId: string; type: string; txnId: string; eventId: string; content: Content };
 export type RoomEvent = { type: string; sender: string; event_id: string; content: Content };
@@ -24,6 +25,14 @@ export class FakeHomeserver {
   encryptedRooms = new Set<string>();
   // The account the access token belongs to.
   userId = BOT_USER;
+  // Who was invited to or is in each room, room ID to user ID to membership.
+  members = new Map<string, Map<string, string>>();
+  // Rooms the plugin created, oldest first, with what it asked for.
+  created: { roomId: string; body: CreateRoom }[] = [];
+  // Room state the plugin set, `${roomId} ${type} ${stateKey}` to content.
+  state = new Map<string, unknown>();
+  // Refuses invites as over the rate limit for longer than the plugin waits.
+  refuseInvites = false;
   // How many of the next sends to refuse as over the rate limit.
   rateLimitSends = 0;
   // The position each /sync asked from, oldest first; null for a first sync.
@@ -50,6 +59,20 @@ export class FakeHomeserver {
 
   reactions() {
     return this.sent.filter((event) => event.type === "m.reaction").map((event) => event.content["m.relates_to"]);
+  }
+
+  // The rooms created for issues, without the space that lists them.
+  issueRooms() {
+    return this.created.filter(({ body }) => body.creation_content?.type !== "m.space");
+  }
+
+  space() {
+    return this.created.find(({ body }) => body.creation_content?.type === "m.space");
+  }
+
+  setMembership(roomId: string, userId: string, membership: string) {
+    if (!this.members.has(roomId)) this.members.set(roomId, new Map());
+    this.members.get(roomId)!.set(userId, membership);
   }
 
   // Another user sends a message into a room.
@@ -88,6 +111,35 @@ export class FakeHomeserver {
     if (method === "GET" && segments[0] === "rooms" && segments[2] === "state" && segments[3] === "m.room.encryption") {
       return this.encryptedRooms.has(segments[1]) ? Response.json({ algorithm: "m.megolm.v1.aes-sha2" }) : notFound("Event not found");
     }
+    if (method === "POST" && path === "/createRoom") {
+      const body = JSON.parse(String(init?.body)) as CreateRoom;
+      const alias = `#${body.room_alias_name}:example.com`;
+      if (this.aliases.has(alias)) return Response.json({ errcode: "M_ROOM_IN_USE", error: "Room alias already taken" }, { status: 400 });
+      const roomId = `!created-${this.created.length + 1}`;
+      this.aliases.set(alias, roomId);
+      this.created.push({ roomId, body });
+      this.setMembership(roomId, this.userId, "join");
+      for (const userId of body.invite ?? []) this.setMembership(roomId, userId, "invite");
+      return Response.json({ room_id: roomId });
+    }
+    if (method === "POST" && segments[0] === "rooms" && segments[2] === "invite") {
+      if (this.refuseInvites) return Response.json({ errcode: "M_LIMIT_EXCEEDED", error: "Too many requests", retry_after_ms: 300_000 }, { status: 429 });
+      this.setMembership(segments[1], (JSON.parse(String(init?.body)) as { user_id: string }).user_id, "invite");
+      return Response.json({});
+    }
+    if (method === "GET" && segments[0] === "rooms" && segments[2] === "joined_members") {
+      const joined = [...(this.members.get(segments[1]) ?? [])].filter(([, membership]) => membership === "join");
+      return Response.json({ joined: Object.fromEntries(joined.map(([userId]) => [userId, {}])) });
+    }
+    if (method === "GET" && segments[0] === "rooms" && segments[2] === "state" && segments[3] === "m.room.member") {
+      const membership = this.members.get(segments[1])?.get(segments[4]);
+      return membership ? Response.json({ membership }) : notFound("Event not found");
+    }
+    if (method === "PUT" && segments[0] === "rooms" && segments[2] === "state") {
+      this.state.set([segments[1], segments[3], segments[4] ?? ""].join(" "), JSON.parse(String(init?.body)));
+      return Response.json({ event_id: `$state-${this.state.size}` });
+    }
+
     if (method === "GET" && path === "/sync") return this.sync(new URL(url).searchParams.get("since"));
 
     if (method === "GET" && segments[0] === "directory" && segments[1] === "room") {

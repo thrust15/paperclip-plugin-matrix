@@ -4,11 +4,12 @@ import { sayCannotRead, sayIfCannotRead } from "./encryption.js";
 import { completeLink, LINK_COMMAND, linkedUser } from "./links.js";
 import manifest from "./manifest.js";
 import { errorMessage, joinRoom, sendNotice, sendReaction, type Bot, type Matrix } from "./matrix.js";
+import { botServerName, ensureIssueRoom, isClosed, issueOfRoom, roomLink } from "./issue-rooms.js";
 import { issueLabel, issueOfThread, notice, pageUrl, rememberIssueThread } from "./messages.js";
 import { projectOfRoom } from "./project-rooms.js";
 
-// Each issue has one Matrix thread. Its root is the first message the plugin posts about the issue,
-// or, for an issue someone asked for from Matrix, the message that asked.
+// What people write in Matrix. In an issue's own room (see issue-rooms.ts) everything a linked person
+// writes is a comment on the issue. Elsewhere, a message to the bot asks for work.
 
 // Issues created from a Matrix message. originId is the message's event ID.
 export const MESSAGE_ORIGIN = `plugin:${manifest.id}:message` as const;
@@ -31,6 +32,8 @@ export type RoomEvent = {
 // The state events an invite carries. The bot's own membership event says who invited it.
 export type InviteEvent = { type: string; sender: string; state_key?: string; content: { membership?: string; is_direct?: boolean } };
 
+const FILE_TYPES = new Set(["m.image", "m.file", "m.audio", "m.video"]);
+
 // Paperclip refuses to give work to agents in these states.
 const UNASSIGNABLE_STATUSES = new Set(["terminated", "pending_approval"]);
 
@@ -39,12 +42,16 @@ const directRoomKey = (companyId: string, roomId: string) =>
 const copiedReplyKey = (companyId: string, eventId: string) =>
   ({ scopeKind: "company", scopeId: companyId, namespace: "copied-replies", stateKey: eventId }) as const;
 
-// Handles one message someone sent in a room the bot is in: a link code, a command, a reply in an
-// issue thread, or a request for work. Only linked people's replies and requests count; everything else is ignored.
+// Handles one message someone sent in a room the bot is in: a link code, a command, a comment on an
+// issue, or a request for work. Only linked people's comments and requests count; everything else is ignored.
 export async function handleRoomEvent(ctx: PluginContext, matrix: Matrix, bot: Bot, companyId: string, roomId: string, event: RoomEvent) {
   // An encrypted message, or encryption being turned on: the bot will hear nothing more here.
   if (event.type === "m.room.encrypted" || event.type === "m.room.encryption") {
     await sayCannotRead(ctx, matrix, companyId, roomId);
+    return;
+  }
+  if (event.type === "m.room.message" && FILE_TYPES.has(event.content.msgtype ?? "")) {
+    await refuseFile(ctx, matrix, companyId, roomId, event);
     return;
   }
   // Only typed text; the bot's own messages are notices, so this also skips them.
@@ -65,27 +72,55 @@ export async function handleRoomEvent(ctx: PluginContext, matrix: Matrix, bot: B
     return;
   }
 
-  // A message in any thread is a reply there, never a new request: Matrix threads cannot hold threads.
+  // In an issue's room it does not matter whether it is a plain message, a reply or in a thread.
   const relation = event.content["m.relates_to"];
+  const roomIssueId = await issueOfRoom(ctx, companyId, roomId);
+  if (roomIssueId) {
+    const text = withoutBotMention(relation?.["m.in_reply_to"] ? withoutQuote(body) : body, bot);
+    if (text) await copyToIssue(ctx, matrix, companyId, roomId, event, roomIssueId, text);
+    return;
+  }
+
+  // A message in any thread is a reply there, never a new request: Matrix threads cannot hold threads.
   if (relation?.rel_type === "m.thread") {
-    if (relation.event_id) await copyReply(ctx, matrix, companyId, roomId, event, relation.event_id, body);
+    const issueId = relation.event_id ? await issueOfThread(ctx, companyId, relation.event_id) : null;
+    if (issueId) await copyToIssue(ctx, matrix, companyId, roomId, event, issueId, body, relation.event_id);
     return;
   }
   if (await asksBot(ctx, bot, companyId, roomId, event)) await startWork(ctx, matrix, bot, companyId, roomId, event, body);
 }
 
-// A linked person's reply in an issue thread becomes their comment on the issue.
-async function copyReply(ctx: PluginContext, matrix: Matrix, companyId: string, roomId: string, event: RoomEvent, rootEventId: string, body: string) {
-  const issueId = await issueOfThread(ctx, companyId, rootEventId);
-  if (!issueId) return;
+// A linked person's message about an issue becomes their comment on it.
+async function copyToIssue(ctx: PluginContext, matrix: Matrix, companyId: string, roomId: string, event: RoomEvent, issueId: string, body: string, threadRoot?: string) {
   const userId = await linkedUser(ctx, companyId, event.sender);
   if (!userId) return;
   // The sync loop reads a message again if the plugin stops before saving its position.
   if (await ctx.state.get(copiedReplyKey(companyId, event.event_id))) return;
 
-  await ctx.issues.createComment(issueId, body, companyId, { actorUserId: userId });
+  try {
+    await ctx.issues.createComment(issueId, body, companyId, { actorUserId: userId });
+  } catch (error) {
+    const reason = `Could not add this to the issue: ${errorMessage(error)}`;
+    await sendNotice(ctx, matrix, roomId, `not-copied-${event.event_id}`, notice(reason, null), threadRoot);
+    return;
+  }
   await ctx.state.set(copiedReplyKey(companyId, event.event_id), issueId);
   await sendReaction(ctx, matrix, roomId, event.event_id, "✅");
+
+  // Paperclip wakes the agent for a comment, except on a closed issue. Without this, the tick would
+  // suggest someone is going to answer.
+  const issue = await ctx.issues.get(issueId, companyId);
+  if (!issue || !isClosed(issue)) return;
+  const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);
+  const closed = `Added, but ${issue.identifier ?? "this issue"} is ${issue.status}, so no agent is told. Reopen it in Paperclip if it needs more work.`;
+  await sendNotice(ctx, matrix, roomId, `closed-${event.event_id}`, notice(closed, link), threadRoot);
+}
+
+// Paperclip has no way for a plugin to add files to an issue. Saying so beats ignoring a photo.
+async function refuseFile(ctx: PluginContext, matrix: Matrix, companyId: string, roomId: string, event: RoomEvent) {
+  if (!(await issueOfRoom(ctx, companyId, roomId)) || !(await linkedUser(ctx, companyId, event.sender))) return;
+  const reason = "I can only pass on text. Add this file to the issue in Paperclip.";
+  await sendNotice(ctx, matrix, roomId, `no-file-${event.event_id}`, notice(reason, null));
 }
 
 // Every message in a direct message room is for the bot; elsewhere a message must mention it.
@@ -117,6 +152,11 @@ function withoutBotMention(body: string, bot: Bot): string {
   return body;
 }
 
+// Older clients start a reply with the message it answers, as lines marked "> " and an empty line.
+function withoutQuote(body: string): string {
+  return body.replace(/^(?:>.*\n)+\n?/, "").trim();
+}
+
 function titleOf(request: string): string {
   const firstLine = request.split("\n")[0].trim();
   return firstLine.length > MAX_TITLE_LENGTH ? `${firstLine.slice(0, MAX_TITLE_LENGTH)}…` : firstLine;
@@ -141,8 +181,8 @@ async function chooseAgent(ctx: PluginContext, matrix: Matrix, companyId: string
 }
 
 // A linked person's request becomes an issue they created, assigned to an agent and ready for it to
-// start. Their message is the root of the issue's thread, so the agent's comments land under it and
-// their replies there carry on the conversation.
+// start. The issue gets its own room, where the conversation carries on; replies in a thread under
+// their message also become comments.
 async function startWork(ctx: PluginContext, matrix: Matrix, bot: Bot, companyId: string, roomId: string, event: RoomEvent, body: string) {
   const userId = await linkedUser(ctx, companyId, event.sender);
   const request = withoutBotMention(body, bot);
@@ -180,7 +220,19 @@ async function startWork(ctx: PluginContext, matrix: Matrix, bot: Bot, companyId
   }
   await rememberIssueThread(ctx, companyId, issue.id, { roomId, eventId: event.event_id });
   await sendReaction(ctx, matrix, roomId, event.event_id, "✅");
-  // Replaces the usual "New issue" message, which is not posted for these issues.
+  // The homeserver may make a new room wait for minutes. Other messages must not wait with it.
+  void announceIssue(ctx, matrix, companyId, roomId, event.event_id, issue, agent).catch((error) => {
+    ctx.logger.warn("Could not announce an issue asked for from Matrix", { issueId: issue.id, error: errorMessage(error) });
+  });
+}
+
+// Opens the new issue's room and links to it under the message that asked.
+async function announceIssue(ctx: PluginContext, matrix: Matrix, companyId: string, roomId: string, requestEventId: string, issue: Issue, agent: Agent) {
+  const room = await ensureIssueRoom(ctx, matrix, companyId, issue.id).catch((error) => {
+    ctx.logger.warn("Could not open a room for a new issue", { issueId: issue.id, error: errorMessage(error) });
+    return null;
+  });
   const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);
-  await sendNotice(ctx, matrix, roomId, `created-${issue.id}`, notice(`Created ${issueLabel(issue)}, assigned to ${agent.name}`, link), event.event_id);
+  const where = room ? ` Its room: ${roomLink(room.roomId, await botServerName(ctx, matrix))}` : "";
+  await sendNotice(ctx, matrix, roomId, `created-${issue.id}`, notice(`Created ${issueLabel(issue)}, assigned to ${agent.name}.${where}`, link), requestEventId);
 }

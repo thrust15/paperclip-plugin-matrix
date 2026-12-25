@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Company, Issue, IssueComment, Project } from "@paperclipai/plugin-sdk";
+import type { Agent, Company, Issue, Project } from "@paperclipai/plugin-sdk";
 import { createTestHarness, type TestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.js";
 import plugin from "../src/worker.js";
 import { BOT_NAME, BOT_USER, FakeHomeserver, HOMESERVER } from "./fake-homeserver.js";
+import { restrictState } from "./scoped-state.js";
 
 const COMPANY = "co-1";
 const ROOM = "!general";
@@ -50,6 +51,14 @@ async function setUp(settings: Record<string, unknown> = config, beforeStart?: (
     projects: [{ id: "project-1", companyId: COMPANY, name: "Website", leadAgentId: "agent-2" } as Project],
     accessMembers: [member("user-alice")],
   });
+  // Paperclip records the person the plugin acts for as the issue's creator; the harness does not.
+  const createIssue = harness.ctx.issues.create.bind(harness.ctx.issues);
+  harness.ctx.issues.create = async (input) => {
+    const created = { ...(await createIssue(input)), createdByUserId: input.actor?.actorUserId ?? null };
+    harness.seed({ issues: [created] });
+    return created;
+  };
+  restrictState(harness);
   await plugin.definition.setup(harness.ctx);
   await harness.performAction(
     "setProjectRoom",
@@ -105,9 +114,11 @@ function linkStatus(harness: TestHarness, userId = "user-alice") {
   return harness.performAction<{ matrixUserId: string | null }>("linkStatus", {}, { companyId: COMPANY, actor: { type: "user", userId, companyId: COMPANY } });
 }
 
-async function createIssueThread(harness: TestHarness, homeserver: FakeHomeserver) {
-  await harness.emit("issue.created", {}, issueEvent);
-  return homeserver.messageEventsIn(ROOM)[0].eventId;
+// A thread posted by a version of the plugin that used threads instead of rooms.
+async function createIssueThread(harness: TestHarness) {
+  const root = { roomId: ROOM, eventId: "$old-thread" };
+  await harness.ctx.state.set({ scopeKind: "company", scopeId: COMPANY, namespace: "threads", stateKey: root.eventId }, "issue-1");
+  return root.eventId;
 }
 
 afterEach(async () => {
@@ -116,57 +127,11 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-describe("issue threads", () => {
-  it("posts later news about an issue in the thread its first message started", async () => {
-    const { harness, homeserver } = await setUp();
-    const root = await createIssueThread(harness, homeserver);
-
-    await harness.emit("issue.updated", { status: "done", _previous: { status: "in_review" } }, issueEvent);
-    await harness.emit("agent.run.failed", { runId: "run-1", agentId: "agent-1", issueId: "issue-1", error: "boom" }, { companyId: COMPANY, entityType: "heartbeat_run", entityId: "run-1" });
-
-    const [, done, failed] = homeserver.messagesIn(ROOM);
-    expect(done["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: root });
-    expect(failed["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: root });
-  });
-
-  it("starts a thread from the first message about an issue it has not posted before", async () => {
-    const { harness, homeserver } = await setUp();
-
-    await harness.emit("issue.updated", { status: "done", _previous: { status: "in_review" } }, issueEvent);
-    await harness.emit("agent.run.failed", { runId: "run-1", agentId: "agent-1", issueId: "issue-1", error: "boom" }, { companyId: COMPANY, entityType: "heartbeat_run", entityId: "run-1" });
-
-    const [done, failed] = homeserver.messageEventsIn(ROOM);
-    expect(done.content["m.relates_to"]).toBeUndefined();
-    expect(failed.content["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: done.eventId });
-  });
-
-  it("starts one thread when two messages about a new issue are posted at once", async () => {
-    const { harness, homeserver } = await setUp();
-
-    await Promise.all([
-      harness.emit("issue.created", {}, issueEvent),
-      harness.emit("agent.run.failed", { runId: "run-1", agentId: "agent-1", issueId: "issue-1", error: "boom" }, { companyId: COMPANY, entityType: "heartbeat_run", entityId: "run-1" }),
-    ]);
-
-    const [first, second] = homeserver.messageEventsIn(ROOM);
-    expect(second.content["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: first.eventId });
-  });
-
-  it("retries a message the homeserver refused as over its rate limit", async () => {
-    const { harness, homeserver } = await setUp();
-    homeserver.rateLimitSends = 1;
-
-    await harness.emit("issue.created", {}, issueEvent);
-
-    expect(homeserver.messagesIn(ROOM)).toHaveLength(1);
-  });
-});
-
-describe("replies", () => {
+describe("replies in old threads", () => {
   it("copies a linked user's reply in an issue thread to the issue as their comment", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
     const reply = message(ALICE, "The login page also breaks on Safari", root);
 
     homeserver.deliver(ROOM, reply);
@@ -181,7 +146,7 @@ describe("replies", () => {
   it("copies a reply once when it reads it twice", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
     const reply = message(ALICE, "The login page also breaks on Safari", root);
 
     homeserver.deliver(ROOM, reply);
@@ -194,7 +159,7 @@ describe("replies", () => {
   it("does not copy an edit to a reply as another comment", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
     const reply = message(ALICE, "The login page also breaks on Safar", root);
 
     homeserver.deliver(ROOM, reply);
@@ -208,7 +173,7 @@ describe("replies", () => {
   it("ignores replies from Matrix users who have not linked an account", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
 
     homeserver.deliver(ROOM, message(MALLORY, "Not from a linked user", root));
     await homeserver.read();
@@ -219,7 +184,7 @@ describe("replies", () => {
   it("ignores messages outside issue threads and the bot's own messages", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
 
     homeserver.deliver(ROOM, message(ALICE, "Not in a thread"));
     homeserver.deliver(ROOM, message(ALICE, "In some other thread", "$not-an-issue"));
@@ -271,7 +236,7 @@ describe("linking accounts", () => {
   it("unlinks, after which replies are no longer copied", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
 
     await harness.performAction("unlink", {}, { companyId: COMPANY, actor: { type: "user", userId: "user-alice", companyId: COMPANY } });
     homeserver.deliver(ROOM, message(ALICE, "After unlinking", root));
@@ -282,62 +247,8 @@ describe("linking accounts", () => {
   });
 });
 
-describe("agent comments", () => {
-  // Paperclip's comment event carries only the first 120 characters, so the plugin reads the comment.
-  const longBody = `I found the cause.\n\n${"The session cookie expires too early. ".repeat(6)}`;
-  const comment = (fields: Partial<IssueComment>) =>
-    ({ id: "comment-1", companyId: COMPANY, issueId: "issue-1", body: longBody, authorAgentId: "agent-1", authorUserId: null, ...fields }) as IssueComment;
-  const commentEvent = (actorType: "agent" | "user" | "plugin") => ({ ...issueEvent, actorType, actorId: "someone" });
-
-  it("posts an agent's comment in full in the issue's thread", async () => {
-    const { harness, homeserver } = await setUp();
-    const root = await createIssueThread(harness, homeserver);
-    harness.seed({ issueComments: [comment({})] });
-
-    await harness.emit("issue.comment.created", { commentId: "comment-1", bodySnippet: longBody.slice(0, 120) }, commentEvent("agent"));
-
-    const [, posted] = homeserver.messagesIn(ROOM);
-    expect(posted["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: root });
-    expect(posted.body).toContain("Builder");
-    expect(posted.body).toContain(longBody);
-  });
-
-  it("does not post comments by people or by plugins, so replies copied from Matrix are not echoed", async () => {
-    const { harness, homeserver } = await setUp();
-    await createIssueThread(harness, homeserver);
-    harness.seed({ issueComments: [comment({ authorAgentId: null, authorUserId: "user-alice" })] });
-
-    await harness.emit("issue.comment.created", { commentId: "comment-1" }, commentEvent("plugin"));
-    await harness.emit("issue.comment.created", { commentId: "comment-1" }, commentEvent("user"));
-
-    expect(homeserver.messagesIn(ROOM)).toHaveLength(1);
-  });
-
-  it("renders the agent's Markdown, showing any HTML in it as text", async () => {
-    const { harness, homeserver } = await setUp();
-    await createIssueThread(harness, homeserver);
-    harness.seed({ issueComments: [comment({ body: "**Fixed.** See `login.ts`.\n\n<img src=x>" })] });
-
-    await harness.emit("issue.comment.created", { commentId: "comment-1" }, commentEvent("agent"));
-
-    const [, posted] = homeserver.messagesIn(ROOM);
-    expect(posted.formatted_body).toContain("<strong>Fixed.</strong>");
-    expect(posted.formatted_body).toContain("<code>login.ts</code>");
-    expect(posted.formatted_body).toContain("&lt;img src=x&gt;");
-  });
-
-  it("does not start a thread for an agent's comment", async () => {
-    const { harness, homeserver } = await setUp();
-    harness.seed({ issueComments: [comment({})] });
-
-    await harness.emit("issue.comment.created", { commentId: "comment-1" }, commentEvent("agent"));
-
-    expect(homeserver.sent).toHaveLength(0);
-  });
-});
-
 describe("starting work", () => {
-  it("turns a linked person's mention into an issue for the default agent, with their message as the thread's root", async () => {
+  it("turns a linked person's mention into an issue for the default agent, with its own room", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
     const request = mention(ALICE, "Fix the signup form\nIt rejects addresses with a plus sign.");
@@ -354,17 +265,25 @@ describe("starting work", () => {
       projectId: null,
     });
     expect(homeserver.reactions()).toContainEqual(expect.objectContaining({ event_id: request.event_id }));
+    await vi.waitFor(() => expect(homeserver.messagesIn(ROOM)).toHaveLength(1));
     const [confirmation] = homeserver.messagesIn(ROOM);
     expect(confirmation["m.relates_to"]).toMatchObject({ rel_type: "m.thread", event_id: request.event_id });
     expect(confirmation.body).toContain("assigned to Builder");
+    const [room] = homeserver.issueRooms();
+    expect(room.body).toMatchObject({ name: created.title, invite: [ALICE] });
+    expect(confirmation.body).toContain(encodeURIComponent(room.roomId));
 
-    // Replies in the thread carry the conversation on.
+    // The conversation carries on in the room, and replies in the thread are not lost either.
+    homeserver.deliver(room.roomId, message(ALICE, "Only since yesterday"));
     homeserver.deliver(ROOM, message(ALICE, "Also on the mobile site", request.event_id));
     await homeserver.read();
-    expect(await harness.ctx.issues.listComments(created.id, COMPANY)).toEqual([expect.objectContaining({ body: "Also on the mobile site" })]);
+    expect(await harness.ctx.issues.listComments(created.id, COMPANY)).toEqual([
+      expect.objectContaining({ body: "Only since yesterday" }),
+      expect.objectContaining({ body: "Also on the mobile site" }),
+    ]);
   });
 
-  it("does not post the usual new-issue message for an issue asked for from Matrix", async () => {
+  it("opens one room for an issue asked for from Matrix", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
     homeserver.deliver(ROOM, mention(ALICE, "Fix the signup form"));
@@ -373,7 +292,8 @@ describe("starting work", () => {
 
     await harness.emit("issue.created", {}, { companyId: COMPANY, entityType: "issue", entityId: created.id });
 
-    expect(homeserver.messagesIn(ROOM)).toHaveLength(1);
+    await vi.waitFor(() => expect(homeserver.messagesIn(ROOM)).toHaveLength(1));
+    expect(homeserver.issueRooms()).toHaveLength(1);
   });
 
   it("gives work asked for in a project's room to the project's lead agent", async () => {
@@ -585,7 +505,7 @@ describe("reading rooms", () => {
   it("handles a batch once when the settings are saved while the plugin is part-way through it", async () => {
     const { harness, homeserver } = await setUp();
     await linkAlice(harness, homeserver);
-    const root = await createIssueThread(harness, homeserver);
+    const root = await createIssueThread(harness);
     const createComment = harness.ctx.issues.createComment.bind(harness.ctx.issues);
     // The first comment is written by the loop the save replaces, after the new loop has had time
     // to read the same batch if it does not wait for this one.
@@ -689,7 +609,7 @@ describe("private network", () => {
       vi.spyOn(harness.ctx.http, "fetch").mockRejectedValue(new Error("All resolved IPs for matrix.example.com are in private/reserved ranges"));
     });
 
-    await harness.emit("issue.created", {}, issueEvent);
+    await harness.emit("agent.run.failed", { runId: "run-1", agentId: "agent-1", issueId: "issue-1", error: "boom" }, { companyId: COMPANY, entityType: "heartbeat_run", entityId: "run-1" });
 
     expect(homeserver.messagesIn(ROOM)).toHaveLength(1);
   });
