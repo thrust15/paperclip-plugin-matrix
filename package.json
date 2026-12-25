@@ -1,6 +1,6 @@
 {
   "name": "@thomas-elliott/paperclip-plugin-matrix",
-  "version": "0.2.0-nik.1",
+  "version": "0.2.1-nik.1",
   "type": "module",
   "description": "Connect a Paperclip instance to Matrix",
   "scripts": {

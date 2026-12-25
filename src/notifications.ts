@@ -27,17 +27,36 @@ async function issueCreated(ctx: PluginContext, matrix: Matrix, event: PluginEve
 
 const CLOSED_NEWS: Partial<Record<string, string>> = { done: "Done", cancelled: "Cancelled" };
 
-// issue.updated lists the fields that changed, with their old values under `_previous`. Closing and
-// reopening are news. Other changes only matter to the room itself: its name, and who is in it.
+// Paperclip reports a changed status in several forms. An edit has `status` and `_previous.status`. When
+// an agent's run closes the issue there is `toStatus` and `fromStatus` instead, and when Paperclip itself
+// reopens it for a new message, `reopenedFrom` or `previousStatus` holds the old status.
+type StatusPayload = {
+  status?: string;
+  toStatus?: string;
+  _previous?: { status?: string };
+  fromStatus?: string;
+  reopenedFrom?: string;
+  previousStatus?: string;
+};
+
+function statusChange(payload: StatusPayload): { from?: string; to?: string } {
+  return {
+    from: payload._previous?.status ?? payload.fromStatus ?? payload.reopenedFrom ?? payload.previousStatus,
+    to: payload.status ?? payload.toStatus,
+  };
+}
+
+// Closing and reopening are news. Other changes only matter to the room itself: its name, and who is
+// in it.
 async function issueUpdated(ctx: PluginContext, matrix: Matrix, event: PluginEvent) {
   const { entityId: issueId, companyId } = event;
   if (!issueId) return;
-  const payload = event.payload as { status?: string; assigneeUserId?: string | null; _previous?: { status?: string } };
-  const previousStatus = payload._previous?.status;
-  const closed = payload.status ? CLOSED_NEWS[payload.status] : undefined;
-  const reopened = Boolean(payload.status && !closed && previousStatus && CLOSED_NEWS[previousStatus]);
+  const payload = event.payload as StatusPayload & { assigneeUserId?: string | null };
+  const { from, to } = statusChange(payload);
+  const closed = to ? CLOSED_NEWS[to] : undefined;
+  const reopened = Boolean(to && !closed && from && CLOSED_NEWS[from]);
 
-  if ((closed && previousStatus && previousStatus !== payload.status) || reopened) {
+  if ((closed && from && from !== to) || reopened) {
     const issue = await ctx.issues.get(issueId, companyId);
     if (!issue) return;
     const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);

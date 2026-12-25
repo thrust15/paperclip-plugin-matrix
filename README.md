@@ -46,6 +46,7 @@ This is version 0.1.1 by [Thomas Elliott](https://github.com/thomas-elliott/pape
 - All state is kept for the company. Paperclip refuses the rest when the plugin reacts to a Matrix
   message, which could stop such a reaction half-way. State from 0.1.1 is copied at the start and left
   in place, so going back to 0.1.1 works.
+- "Done" and "Reopened" are also posted when an agent's run or Paperclip itself changes the status.
 
 ## Limitations
 

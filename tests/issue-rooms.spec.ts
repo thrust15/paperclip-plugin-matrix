@@ -296,6 +296,41 @@ describe("closing and reopening", () => {
     expect(homeserver.members.get(roomId)?.get(ALICE)).toBe("invite");
   });
 
+  // What Paperclip 2026.1214 sends when it changes a status itself, rather than for someone's edit.
+  it("says so when an agent's run closes the issue and a new message reopens it", async () => {
+    const { harness, homeserver } = await setUp();
+    harness.seed({ issues: [issue({ status: "in_progress" })] });
+    await created(harness);
+    const { roomId } = homeserver.issueRooms()[0];
+
+    harness.seed({ issues: [issue({ status: "done" })] });
+    await harness.emit("issue.updated", { source: "native_status_decision", fromStatus: "in_progress", toStatus: "done" }, issueEvent);
+    expect(bodies(homeserver, roomId).at(-1)).toMatch(/^Done: ACME-7/);
+
+    for (const payload of [
+      { source: "undelivered_comment_backstop", status: "todo", reopened: true, reopenedFrom: "done" },
+      { source: "queued_comment_send", status: "todo", previousStatus: "done" },
+    ]) {
+      const before = bodies(homeserver, roomId).length;
+      harness.seed({ issues: [issue({ status: "todo" })] });
+      await harness.emit("issue.updated", payload, issueEvent);
+      expect(bodies(homeserver, roomId)).toHaveLength(before + 1);
+      expect(bodies(homeserver, roomId).at(-1)).toMatch(/^Reopened: ACME-7/);
+    }
+  });
+
+  it("stays silent when an agent's run changes the status of an open issue", async () => {
+    const { harness, homeserver } = await setUp();
+    harness.seed({ issues: [issue({ status: "in_progress" })] });
+    await created(harness);
+    const { roomId } = homeserver.issueRooms()[0];
+    const before = bodies(homeserver, roomId).length;
+
+    harness.seed({ issues: [issue({ status: "in_review" })] });
+    await harness.emit("issue.updated", { source: "native_status_decision", fromStatus: "in_progress", toStatus: "in_review" }, issueEvent);
+    expect(bodies(homeserver, roomId)).toHaveLength(before);
+  });
+
   it("follows a new title, without a message", async () => {
     const { harness, homeserver } = await setUp();
     harness.seed({ issues: [issue()] });
