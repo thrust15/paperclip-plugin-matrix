@@ -107,12 +107,16 @@ async function copyToIssue(ctx: PluginContext, matrix: Matrix, companyId: string
   await ctx.state.set(copiedReplyKey(companyId, event.event_id), issueId);
   await sendReaction(ctx, matrix, roomId, event.event_id, "✅");
 
-  // Paperclip wakes the agent for a comment, except on a closed issue. Without this, the tick would
-  // suggest someone is going to answer.
+  // Paperclip wakes the agent for a comment right away, except on a closed issue. It reopens a done issue
+  // for it a little later, but not one a person closed, which a plugin cannot see, nor a cancelled one.
+  // Without this, the tick would suggest someone is going to answer.
   const issue = await ctx.issues.get(issueId, companyId);
   if (!issue || !isClosed(issue)) return;
   const link = await pageUrl(ctx, matrix, companyId, `issues/${issue.identifier ?? issue.id}`);
-  const closed = `Added, but ${issue.identifier ?? "this issue"} is ${issue.status}, so no agent is told. Reopen it in Paperclip if it needs more work.`;
+  const label = issue.identifier ?? "this issue";
+  const closed = issue.status === "done"
+    ? `Added. ${label} was already done. If an agent closed it, Paperclip reopens it for your message within a few minutes. If you closed it yourself, reopen it in Paperclip.`
+    : `Added, but ${label} is ${issue.status}, so no agent is told. Reopen it in Paperclip if it needs more work.`;
   await sendNotice(ctx, matrix, roomId, `closed-${event.event_id}`, notice(closed, link), threadRoot);
 }
 

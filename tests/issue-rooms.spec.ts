@@ -437,11 +437,14 @@ describe("writing in an issue's room", () => {
     expect(homeserver.reactions()).toHaveLength(0);
   });
 
-  it("says that a comment on a closed issue wakes nobody", async () => {
-    const { homeserver, roomId, send } = await setUpRoom({ status: "done" });
+  it.each([
+    ["done", "ACME-7 was already done. If an agent closed it, Paperclip reopens it"],
+    ["cancelled", "ACME-7 is cancelled, so no agent is told"],
+  ] as const)("says what happens to a comment on an issue that is %s", async (status, text) => {
+    const { homeserver, roomId, send } = await setUpRoom({ status });
 
     expect(await send(message(ALICE, "One more thing"))).toHaveLength(1);
-    expect(bodies(homeserver, roomId).at(-1)).toContain("ACME-7 is done, so no agent is told");
+    expect(bodies(homeserver, roomId).at(-1)).toContain(text);
   });
 
   it("says why when Paperclip refuses the comment", async () => {
